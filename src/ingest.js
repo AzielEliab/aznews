@@ -17,7 +17,7 @@ import {
   validateHonestyFlags,
 } from "./guards.js";
 import { assertLambLens } from "./lamb.js";
-import { parseSignedIsoEpoch } from "./time.js";
+import { parseSignedIsoEpoch, toIsoUtc } from "./time.js";
 
 /**
  * Decode minimal XML entities for deterministic RSS/Atom parsing without external deps.
@@ -44,6 +44,67 @@ function xmlTag(xml, tag) {
   const re = new RegExp("<" + escaped + "(?:\\s[^>]*)?>([\\s\\S]*?)</" + escaped + ">", "i");
   const m = re.exec(xml);
   return m ? decodeXml(m[1]) : "";
+}
+
+/** Parse a coordinate; rejects booleans, arrays, objects, and non-finite numbers. */
+function parseCoordinate(value, name) {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value === "boolean" || typeof value === "object") {
+    throw new AZNewsError(REFUSAL_CODES.ANCHOR_REQUIRED, `${name} must be a finite number.`);
+  }
+  if (typeof value === "string" && !/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(value.trim())) {
+    throw new AZNewsError(REFUSAL_CODES.ANCHOR_REQUIRED, `${name} must be a finite number.`);
+  }
+  const n = Number(value);
+  if (!Number.isFinite(n)) {
+    throw new AZNewsError(REFUSAL_CODES.ANCHOR_REQUIRED, `${name} must be a finite number.`);
+  }
+  return n;
+}
+
+/** Refuse script-bearing or non-http(s) source URLs. */
+export function assertSafeSourceUrl(url) {
+  const text = String(url || "").trim();
+  if (!text) return;
+  const compact = text.replace(/\s+/g, "").replace(/[\u0000-\u001f]/g, "").toLowerCase();
+  if (/^(?:javascript|data|vbscript|file):/.test(compact)) {
+    throw new AZNewsError(REFUSAL_CODES.ITEM_INCOMPLETE, "source_url must be an http(s) URL; script or data URLs are refused.");
+  }
+  if (/^[a-z][a-z0-9+.-]*:/.test(compact) && !/^https?:\/\//.test(compact)) {
+    throw new AZNewsError(REFUSAL_CODES.ITEM_INCOMPLETE, "source_url must be an http(s) URL.");
+  }
+}
+
+/**
+ * Canonical content/source digest payloads, shared by ingest and lattice verification.
+ */
+export function articleContentPayload(article) {
+  return {
+    event_date: article.event_date,
+    headline: article.headline,
+    named_event: article.named_event,
+    place: article.place ?? "",
+    wording: article.wording,
+  };
+}
+
+export function articleSourcePayload(article) {
+  return {
+    fixture: Boolean(article.fixture),
+    fixture_label: article.fixture_label ?? "",
+    mode: article.mode,
+    published_at: article.published_at,
+    publisher: article.publisher,
+    source_url: article.source_url ?? "",
+  };
+}
+
+export async function computeArticleContentHash(article) {
+  return sha256Canonical(articleContentPayload(article));
+}
+
+export async function computeArticleSourceHash(article) {
+  return sha256Canonical(articleSourcePayload(article));
 }
 
 /**
@@ -108,8 +169,14 @@ export async function normalizeArticle(raw) {
     raw.epistemic || (eventEpoch.year < 1900 ? "RECONSTRUCTED" : "OBSERVED")
   );
   const place = String(raw.place || raw.location || "").trim();
-  const lat = raw.lat === undefined || raw.lat === "" ? null : Number(raw.lat);
-  const lon = raw.lon === undefined || raw.lon === "" ? null : Number(raw.lon);
+  const lat = parseCoordinate(raw.lat, "lat");
+  const lon = parseCoordinate(raw.lon, "lon");
+  if ((lat === null) !== (lon === null)) {
+    throw new AZNewsError(REFUSAL_CODES.ANCHOR_REQUIRED, "Latitude and longitude must be supplied together.");
+  }
+  if (lat !== null && (lat < -90 || lat > 90 || lon < -180 || lon > 180)) {
+    throw new AZNewsError(REFUSAL_CODES.ANCHOR_REQUIRED, "Latitude must be between -90 and 90, and longitude between -180 and 180.");
+  }
   if (epistemic !== "ABSENT" && !place && (lat === null || lon === null)) {
     throw new AZNewsError(
       REFUSAL_CODES.ANCHOR_REQUIRED,
@@ -129,18 +196,17 @@ export async function normalizeArticle(raw) {
   ).sort();
 
   const sourceUrl = String(raw.source_url || raw.url || "").trim();
+  assertSafeSourceUrl(sourceUrl);
   const publisher = String(raw.publisher || raw.source || "supplied").trim();
   const publishedAt = raw.published_at ? parseSignedIsoEpoch(raw.published_at).normalized : eventEpoch.normalized;
   const mode = String(raw.mode || (eventEpoch.year < 2000 ? "historical" : "daily")).trim();
 
-  const contentPayload = {
+  const digestFields = {
     event_date: eventEpoch.normalized,
     headline,
     named_event: namedEvent,
     place,
     wording,
-  };
-  const sourcePayload = {
     fixture,
     fixture_label: fixtureLabel,
     mode,
@@ -148,9 +214,8 @@ export async function normalizeArticle(raw) {
     publisher,
     source_url: sourceUrl,
   };
-
-  const content_hash = await sha256Canonical(contentPayload);
-  const source_hash = await sha256Canonical(sourcePayload);
+  const content_hash = await computeArticleContentHash(digestFields);
+  const source_hash = await computeArticleSourceHash(digestFields);
   const articleId = String(raw.id || "").trim() || `azn-${content_hash.slice(0, 12)}`;
 
   const article = {
@@ -233,14 +298,16 @@ export async function ingestAndPinArticle(raw, opts = {}) {
  */
 export function parseDailyRssXml(xml, defaults = {}) {
   const items = [];
+  const text = String(xml || "");
   const itemRe = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
   let match;
-  while ((match = itemRe.exec(String(xml || ""))) !== null) {
+  while ((match = itemRe.exec(text)) !== null) {
     const block = match[1];
     const title = xmlTag(block, "title");
     const link = xmlTag(block, "link");
     const description = xmlTag(block, "description") || title;
-    const pubDate = xmlTag(block, "pubDate") || xmlTag(block, "dc:date");
+    const rawDate = xmlTag(block, "pubDate") || xmlTag(block, "dc:date");
+    const pubDate = rawDate ? toIsoUtc(rawDate) : "";
     const place = xmlTag(block, "aznews:place") || xmlTag(block, "geo:place") || "";
     const entitiesRaw = xmlTag(block, "aznews:entities");
     const entities = entitiesRaw
@@ -259,6 +326,39 @@ export function parseDailyRssXml(xml, defaults = {}) {
       entities,
       source_url: link,
       publisher: defaults.publisher || "rss-adapter",
+      epistemic: "OBSERVED",
+      fixture: Boolean(defaults.fixture),
+      fixture_label: defaults.fixture_label || "",
+    });
+  }
+
+  // Atom <entry> support: <published> preferred, else <updated>; link href attribute.
+  const entryRe = /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi;
+  while ((match = entryRe.exec(text)) !== null) {
+    const block = match[1];
+    const title = xmlTag(block, "title");
+    const hrefMatch = /<link\b[^>]*\bhref\s*=\s*["']([^"']+)["']/i.exec(block);
+    const link = hrefMatch ? decodeXml(hrefMatch[1]) : xmlTag(block, "link");
+    const description = xmlTag(block, "summary") || xmlTag(block, "content") || title;
+    const rawDate = xmlTag(block, "published") || xmlTag(block, "updated");
+    const pubDate = rawDate ? toIsoUtc(rawDate) : "";
+    const place = xmlTag(block, "aznews:place") || xmlTag(block, "geo:place") || "";
+    const entitiesRaw = xmlTag(block, "aznews:entities");
+    const entities = entitiesRaw
+      ? entitiesRaw.split(",").map((s) => s.trim()).filter(Boolean)
+      : [];
+    items.push({
+      mode: "daily",
+      event_date: pubDate,
+      published_at: pubDate,
+      ingested_at: defaults.ingested_at || new Date().toISOString(),
+      named_event: title,
+      headline: title,
+      wording: description,
+      place,
+      entities,
+      source_url: link,
+      publisher: defaults.publisher || "atom-adapter",
       epistemic: "OBSERVED",
       fixture: Boolean(defaults.fixture),
       fixture_label: defaults.fixture_label || "",

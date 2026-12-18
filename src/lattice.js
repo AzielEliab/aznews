@@ -8,8 +8,8 @@ import { AZNewsError, GENESIS_PREV, HONESTY_FLAGS, REFUSAL_CODES } from "./const
 import { buildGapCard, verify4DMCard } from "./card.js";
 import { sha256Canonical } from "./crypto.js";
 import { scanIdentity, validateHonestyFlags } from "./guards.js";
-import { ingestAndPinArticle } from "./ingest.js";
-import { assertLambLens } from "./lamb.js";
+import { computeArticleContentHash, computeArticleSourceHash, ingestAndPinArticle } from "./ingest.js";
+import { assertLambLens, findCreatorExemption } from "./lamb.js";
 import { parseSignedIsoEpoch } from "./time.js";
 
 export async function computeEntryHash(entry) {
@@ -24,6 +24,15 @@ export async function computeEntryHash(entry) {
     score_is_source: entry.score_is_source,
     source_hash: entry.source_hash ?? null,
     timestamp: entry.timestamp,
+    // Bind top-level card metadata that the 8-field 4DM-CARD h does not cover.
+    card_meta: entry.card
+      ? {
+          author: entry.card.author ?? null,
+          epistemic: entry.card.epistemic ?? null,
+          schema: entry.card.schema ?? null,
+          spec: entry.card.spec ?? null,
+        }
+      : null,
   });
 }
 
@@ -101,6 +110,12 @@ export class LatticeChain {
 
   async appendDissent(params) {
     scanIdentity(params);
+    if (findCreatorExemption(params)) {
+      throw new AZNewsError(
+        REFUSAL_CODES.LAMB_LENS_REFUSE,
+        "creator_exempt / bypass_for_creator is refused: creator-challenge symmetry forbids exemptions."
+      );
+    }
     const targetHash = String(params.target_entry_hash || "").trim();
     const target = this.entries.find((e) => e.entry_hash === targetHash);
     if (!target) {
@@ -126,6 +141,7 @@ export class LatticeChain {
     ).sort();
 
     assertLambLens({
+      ...params,
       actor: reviewer,
       summary: basis,
       note: competingExplanation,
@@ -186,6 +202,8 @@ export class LatticeChain {
   }
 }
 
+const ENTRY_KINDS = new Set(["event_pin", "gap_record", "dissent_review"]);
+
 export async function verifyChain(entries) {
   if (!Array.isArray(entries)) {
     return {
@@ -197,81 +215,108 @@ export async function verifyChain(entries) {
   }
 
   const errors = [];
-  const seenHashes = new Set();
+  const seen = new Map();
   let expectedPrev = GENESIS_PREV;
 
   for (let i = 0; i < entries.length; i += 1) {
     const entry = entries[i];
+    const push = (code, message) => errors.push({ chain_index: i, code, message });
     if (!entry || typeof entry !== "object") {
-      errors.push({ chain_index: i, code: REFUSAL_CODES.HASH_FAIL, message: "entry must be an object" });
+      push(REFUSAL_CODES.HASH_FAIL, "entry must be an object");
       continue;
     }
 
-    if (entry.chain_index !== i) {
-      errors.push({
-        chain_index: i,
-        code: REFUSAL_CODES.HASH_FAIL,
-        message: `expected chain_index ${i}, got ${entry.chain_index}`,
-      });
+    if (entry.chain_index !== i) push(REFUSAL_CODES.HASH_FAIL, `expected chain_index ${i}, got ${entry.chain_index}`);
+    if (entry.prev_hash !== expectedPrev) push(REFUSAL_CODES.HASH_FAIL, `prev_hash mismatch at index ${i}`);
+    if (!ENTRY_KINDS.has(entry.kind)) push(REFUSAL_CODES.HASH_FAIL, `unknown entry kind ${JSON.stringify(entry.kind)}`);
+
+    // Honesty flags on the entry, its article, its card, and its dissent (recursive, case-insensitive).
+    for (const [label, payload] of [["entry", entry], ["article", entry.article], ["card", entry.card], ["dissent", entry.dissent]]) {
+      if (!payload) continue;
+      try {
+        validateHonestyFlags(payload);
+      } catch (err) {
+        push(err instanceof AZNewsError ? err.code : REFUSAL_CODES.HONESTY_REFUSE, `${label}: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
 
-    if (entry.prev_hash !== expectedPrev) {
-      errors.push({
-        chain_index: i,
-        code: REFUSAL_CODES.HASH_FAIL,
-        message: `prev_hash mismatch at index ${i}`,
-      });
-    }
-
-    try {
-      validateHonestyFlags(entry);
-    } catch (err) {
-      errors.push({
-        chain_index: i,
-        code: err instanceof AZNewsError ? err.code : REFUSAL_CODES.HONESTY_REFUSE,
-        message: err instanceof Error ? err.message : String(err),
-      });
+    if (entry.kind === "event_pin") {
+      if (!entry.article || typeof entry.article !== "object") {
+        push(REFUSAL_CODES.HASH_FAIL, "event_pin entry must carry its article");
+      } else {
+        const a = entry.article;
+        const rc = await computeArticleContentHash(a);
+        const rs = await computeArticleSourceHash(a);
+        if (!(rc === a.content_hash && a.content_hash === entry.content_hash)) {
+          push(REFUSAL_CODES.HASH_FAIL, "article content_hash does not match recomputed article content (silent rewrite)");
+        }
+        if (!(rs === a.source_hash && a.source_hash === entry.source_hash)) {
+          push(REFUSAL_CODES.HASH_FAIL, "article source_hash does not match recomputed article source (silent rewrite)");
+        }
+      }
+      if (!entry.card) push(REFUSAL_CODES.HASH_FAIL, "event_pin entry must carry its 4DM-CARD");
+      if (entry.dissent) push(REFUSAL_CODES.HASH_FAIL, "unexpected dissent payload on event_pin entry");
+      if (entry.article && entry.card && typeof entry.card.pi === "object" && entry.card.pi) {
+        if (entry.card.pi.content_hash && entry.card.pi.content_hash !== entry.article.content_hash) {
+          push(REFUSAL_CODES.HASH_FAIL, "card pi.content_hash does not match article.content_hash");
+        }
+        if (entry.card.pi.source_hash && entry.card.pi.source_hash !== entry.article.source_hash) {
+          push(REFUSAL_CODES.HASH_FAIL, "card pi.source_hash does not match article.source_hash");
+        }
+        if (entry.card.epistemic !== entry.article.epistemic) {
+          push(REFUSAL_CODES.HASH_FAIL, "card.epistemic does not match article.epistemic");
+        }
+      }
+    } else if (entry.kind === "gap_record") {
+      if (entry.article !== null && entry.article !== undefined) push(REFUSAL_CODES.HASH_FAIL, "unexpected article payload on gap_record entry");
+      if (entry.dissent !== null && entry.dissent !== undefined) push(REFUSAL_CODES.HASH_FAIL, "unexpected dissent payload on gap_record entry");
+      if (!entry.card) {
+        push(REFUSAL_CODES.HASH_FAIL, "gap_record entry must carry its gap card");
+      } else {
+        if (entry.card.epistemic !== "ABSENT") push(REFUSAL_CODES.HASH_FAIL, "gap_record card must be ABSENT");
+        const ec = await sha256Canonical({ kind: "gap_record", query_epoch: entry.card.t?.epoch, note: entry.card.note });
+        const es = await sha256Canonical({ src: entry.card.src, epistemic: "ABSENT" });
+        if (ec !== entry.content_hash) push(REFUSAL_CODES.HASH_FAIL, "gap_record content_hash mismatch");
+        if (es !== entry.source_hash) push(REFUSAL_CODES.HASH_FAIL, "gap_record source_hash mismatch");
+      }
+    } else if (entry.kind === "dissent_review") {
+      if (entry.article !== null && entry.article !== undefined) push(REFUSAL_CODES.HASH_FAIL, "unexpected article payload on dissent_review entry");
+      if (entry.card !== null && entry.card !== undefined) push(REFUSAL_CODES.HASH_FAIL, "unexpected card payload on dissent_review entry");
+      const d = entry.dissent;
+      if (!d || typeof d !== "object") {
+        push(REFUSAL_CODES.DISSENT_INVALID, "dissent_review entry must carry its dissent payload");
+      } else {
+        const target = d.target_entry_hash;
+        const targetEntry = target ? seen.get(target) : undefined;
+        if (!targetEntry) {
+          push(REFUSAL_CODES.DISSENT_INVALID, `dissent target_entry_hash ${JSON.stringify(target)} does not reference a prior entry`);
+        } else if ((d.target_card_hash ?? null) !== (targetEntry.card_hash ?? null)) {
+          push(REFUSAL_CODES.DISSENT_INVALID, "dissent target_card_hash does not match target entry card_hash");
+        }
+        if ((entry.card_hash ?? null) !== (d.target_card_hash ?? null)) {
+          push(REFUSAL_CODES.DISSENT_INVALID, "dissent entry card_hash does not match dissent.target_card_hash");
+        }
+        const ec = await sha256Canonical(d);
+        const es = await sha256Canonical({ reviewer: d.reviewer, evidence_urls: d.evidence_urls, submitted_at: d.submitted_at });
+        if (ec !== entry.content_hash) push(REFUSAL_CODES.HASH_FAIL, "dissent content_hash does not match stored dissent payload");
+        if (es !== entry.source_hash) push(REFUSAL_CODES.HASH_FAIL, "dissent source_hash does not match stored dissent payload");
+        if (d.overwrites_target !== false || d.creator_challenge_symmetry !== true) {
+          push(REFUSAL_CODES.DISSENT_INVALID, "dissent must keep overwrites_target=false and creator_challenge_symmetry=true");
+        }
+      }
     }
 
     if (entry.card) {
       const cardCheck = await verify4DMCard(entry.card);
-      if (!cardCheck.ok) {
-        errors.push({
-          chain_index: i,
-          code: REFUSAL_CODES.HASH_FAIL,
-          message: cardCheck.error || "4DM-CARD verification failed",
-        });
-      }
-      if (entry.card_hash !== entry.card.h) {
-        errors.push({
-          chain_index: i,
-          code: REFUSAL_CODES.HASH_FAIL,
-          message: "entry.card_hash does not match card.h",
-        });
-      }
-    }
-
-    if (entry.kind === "dissent_review") {
-      const target = entry.dissent?.target_entry_hash;
-      if (!target || !seenHashes.has(target)) {
-        errors.push({
-          chain_index: i,
-          code: REFUSAL_CODES.DISSENT_INVALID,
-          message: `dissent target_entry_hash ${JSON.stringify(target)} does not reference a prior entry`,
-        });
-      }
+      if (!cardCheck.ok) push(REFUSAL_CODES.HASH_FAIL, cardCheck.error || "4DM-CARD verification failed");
+      if (entry.card_hash !== entry.card.h) push(REFUSAL_CODES.HASH_FAIL, "entry.card_hash does not match card.h");
+      if (entry.card.prev !== entry.prev_hash) push(REFUSAL_CODES.HASH_FAIL, "card.prev does not match entry.prev_hash");
     }
 
     const expectedEntryHash = await computeEntryHash(entry);
-    if (entry.entry_hash !== expectedEntryHash) {
-      errors.push({
-        chain_index: i,
-        code: REFUSAL_CODES.HASH_FAIL,
-        message: `entry_hash mismatch at index ${i}`,
-      });
-    }
+    if (entry.entry_hash !== expectedEntryHash) push(REFUSAL_CODES.HASH_FAIL, `entry_hash mismatch at index ${i}`);
 
-    seenHashes.add(entry.entry_hash);
+    seen.set(entry.entry_hash, entry);
     expectedPrev = String(entry.entry_hash || "");
   }
 

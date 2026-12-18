@@ -25,6 +25,36 @@ const HOSTILE_PATTERNS = [
   /\bsurveil\s+private\b/i,
 ];
 
+const EXEMPT_KEYS = new Set(["creator_exempt", "bypass_for_creator", "creatorexempt", "bypassforcreator"]);
+const FALSE_LIKE = new Set(["", "false", "0", "no", "off"]);
+
+/** A creator-exemption claim is any value that is not explicitly false-like. */
+function isExemptionClaim(value) {
+  if (value === false || value === null || value === undefined) return false;
+  if (value === 0) return false;
+  if (typeof value === "string" && FALSE_LIKE.has(value.trim().toLowerCase())) return false;
+  return true;
+}
+
+/** Recursively scan nested objects/arrays for creator_exempt / bypass_for_creator claims. */
+export function findCreatorExemption(value, path = "") {
+  if (value === null || value === undefined || typeof value !== "object") return null;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const hit = findCreatorExemption(value[i], `${path}${i}.`);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  for (const [key, inner] of Object.entries(value)) {
+    const low = String(key).toLowerCase().replace(/-/g, "_");
+    if (EXEMPT_KEYS.has(low) && isExemptionClaim(inner)) return `${path}${key}`;
+    const hit = findCreatorExemption(inner, `${path}${key}.`);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 export function evaluateLambLens(input = {}) {
   const actor = String(input.actor || input.author || "unspecified").trim() || "unspecified";
   const textBlob = [input.summary, input.headline, input.wording, input.note, input.action]
@@ -78,7 +108,7 @@ export function evaluateLambLens(input = {}) {
   let servicePass = true;
   let serviceReason =
     "Conclusion stays examinable with open dissenting trail and creator-challenge symmetry.";
-  if (input.creator_exempt === true || input.bypass_for_creator === true) {
+  if (findCreatorExemption(input)) {
     servicePass = false;
     serviceReason =
       "Service gate refused: creator-challenge symmetry forbids exemptions for Aziel Eliab or any operator.";

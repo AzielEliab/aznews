@@ -23,6 +23,8 @@ import {
 } from "./guards.js";
 import { compareSignedIsoEpochs, parseSignedIsoEpoch } from "./time.js";
 
+export const HASH_RE = /^[0-9a-f]{64}$/;
+
 export function canonicalCardPayload(card) {
   return {
     delta: card.delta ?? null,
@@ -150,6 +152,12 @@ export async function build4DMCard(params) {
       };
 
   const prev = String(params.prev || GENESIS_PREV);
+  if (params.prev !== undefined && params.prev !== null && params.prev !== "" && !HASH_RE.test(String(params.prev))) {
+    throw new AZNewsError(REFUSAL_CODES.HASH_FAIL, "prev must be a 64-character lowercase hex SHA-256 digest.");
+  }
+  if (params.h !== undefined && params.h !== null && params.h !== "" && !HASH_RE.test(String(params.h))) {
+    throw new AZNewsError(REFUSAL_CODES.HASH_FAIL, "h must be a 64-character lowercase hex SHA-256 digest.");
+  }
   const src = String(params.src || "aznews").trim();
   const note = String(params.note || "").trim();
 
@@ -201,11 +209,51 @@ export async function buildGapCard(params) {
   });
 }
 
+/**
+ * Verify a 4DM-CARD: 8-field canonical digest, hash formats, honesty/backdate guards,
+ * and top-level metadata binding (schema, spec, author, epistemic <-> pi).
+ */
 export async function verify4DMCard(card) {
+  const fail = (error) => ({
+    ok: false,
+    expected_h: "",
+    actual_h: String(card?.h || ""),
+    canonical_bytes: 0,
+    error,
+  });
   try {
-    validateEpistemic(card.epistemic);
+    if (!card || typeof card !== "object") return fail("4DM-CARD must be an object");
+    if (card.schema !== SCHEMA) return fail(`schema must be ${SCHEMA}, got ${JSON.stringify(card.schema)}`);
+    if (card.spec !== FOURDMAP_SPEC) return fail(`spec must be ${FOURDMAP_SPEC}, got ${JSON.stringify(card.spec)}`);
+    if (card.author !== AUTHOR) return fail(`author must be ${AUTHOR}, got ${JSON.stringify(card.author)}`);
+    if (!HASH_RE.test(String(card.h ?? ""))) return fail("h must be a 64-character lowercase hex SHA-256 digest");
+    if (!HASH_RE.test(String(card.prev ?? ""))) return fail("prev must be a 64-character lowercase hex SHA-256 digest");
+
+    const epistemic = validateEpistemic(card.epistemic);
+    if (epistemic !== card.epistemic) return fail("epistemic must be a canonical uppercase ladder value");
+    const piIsEmpty = card.pi === PI_EMPTY;
+    if ((epistemic === "ABSENT") !== piIsEmpty) {
+      return fail('epistemic === "ABSENT" if and only if pi === "Π-EMPTY"');
+    }
+    if (!piIsEmpty) {
+      if (!card.pi || typeof card.pi !== "object" || Array.isArray(card.pi)) {
+        return fail("non-gap card pi must be an epistemic object");
+      }
+      if (card.pi.epistemic !== epistemic) {
+        return fail(`top-level epistemic (${epistemic}) does not match pi.epistemic (${JSON.stringify(card.pi.epistemic)})`);
+      }
+    }
+    if (piIsEmpty && card.delta && typeof card.delta === "object" && card.delta.change_kind !== "gap") {
+      return fail("Π-EMPTY card must carry delta.change_kind = gap");
+    }
+
     validateHonestyFlags(card);
     checkBackdateRefusal(card);
+    if (card.gamma && typeof card.gamma === "object" && card.gamma.declared_at && card.t && typeof card.t === "object" && card.t.ingested_at) {
+      if (compareSignedIsoEpochs(card.gamma.declared_at, card.t.ingested_at) < 0) {
+        return fail("4DM-BACKDATE-REFUSE: gamma.declared_at precedes t.ingested_at");
+      }
+    }
     const expected = await computeCardDigest(card);
     const actual = String(card.h || "");
     const ok = expected === actual;
@@ -217,12 +265,6 @@ export async function verify4DMCard(card) {
       ...(ok ? {} : { error: "4DM-CARD digest mismatch (HASH_FAIL)" }),
     };
   } catch (err) {
-    return {
-      ok: false,
-      expected_h: "",
-      actual_h: String(card?.h || ""),
-      canonical_bytes: 0,
-      error: err instanceof Error ? err.message : String(err),
-    };
+    return fail(err instanceof Error ? err.message : String(err));
   }
 }

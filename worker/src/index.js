@@ -37,6 +37,23 @@ export const EVERBLOOMING_SIGIL_SVG = `<svg class="everblooming-sigil" viewBox="
 </svg>`;
 
 const fallbackCounts = new Map();
+export const DOWNLOAD_MAP_MAX_KEYS = 256;
+export const CONTENT_SIGNAL = "search=yes, ai-input=yes, ai-train=yes";
+
+/** Standard security + discovery headers applied to every Worker response. */
+export const SECURITY_HEADERS = Object.freeze({
+  "content-security-policy":
+    "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+  "content-signal": CONTENT_SIGNAL,
+});
+
+function withSecurityHeaders(response) {
+  const headers = new Headers(response.headers);
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) headers.set(k, v);
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
 
 function jsonResponse(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data, null, 2), {
@@ -69,6 +86,11 @@ async function recordDownload(env, fork, branch) {
     return { key, count: next, storage: "cloudflare-kv" };
   }
   const next = (fallbackCounts.get(key) || 0) + 1;
+  if (!fallbackCounts.has(key) && fallbackCounts.size >= DOWNLOAD_MAP_MAX_KEYS) {
+    // Bound the in-memory map: evict the oldest inserted key.
+    const oldest = fallbackCounts.keys().next().value;
+    fallbackCounts.delete(oldest);
+  }
   fallbackCounts.set(key, next);
   return { key, count: next, storage: "memory-isolate-fallback" };
 }
@@ -188,8 +210,7 @@ function renderHomeHtml() {
 </html>`;
 }
 
-export default {
-  async fetch(request, env = {}) {
+async function handleRequest(request, env = {}) {
     const url = new URL(request.url);
     const { pathname, searchParams } = url;
 
@@ -324,5 +345,21 @@ export default {
     }
 
     return jsonResponse({ ok: false, error: "Not found", path: pathname }, 404);
+}
+
+export default {
+  async fetch(request, env = {}) {
+    try {
+      return withSecurityHeaders(await handleRequest(request, env));
+    } catch (err) {
+      const code = err && typeof err === "object" && "code" in err ? String(err.code) : "INTERNAL";
+      const status = code === "4DM-TIME-INVALID" ? 400 : 500;
+      return withSecurityHeaders(
+        jsonResponse(
+          { ok: false, refused: status === 400, code, error: err instanceof Error ? err.message : String(err) },
+          status
+        )
+      );
+    }
   },
 };

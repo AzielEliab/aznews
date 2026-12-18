@@ -107,21 +107,27 @@ export function validateEpistemic(epistemic) {
   return level;
 }
 
-export function validateHonestyFlags(obj) {
-  if (!obj || typeof obj !== "object") return;
-  for (const flag of Object.keys(HONESTY_FLAGS)) {
-    if (flag in obj && obj[flag] !== false) {
+const HONESTY_KEYS = new Set([...Object.keys(HONESTY_FLAGS), "infilled"].map((k) => k.toLowerCase()));
+
+/**
+ * Honesty-flag checks are recursive across nested objects/arrays and case-insensitive
+ * (e.g. LIVE: true or { meta: { live: true } } are refused).
+ */
+export function validateHonestyFlags(obj, path = "") {
+  if (obj === null || obj === undefined || typeof obj !== "object") return;
+  if (Array.isArray(obj)) {
+    obj.forEach((item, i) => validateHonestyFlags(item, `${path}${i}.`));
+    return;
+  }
+  for (const [key, value] of Object.entries(obj)) {
+    const low = String(key).toLowerCase().replace(/-/g, "_");
+    if (HONESTY_KEYS.has(low) && value !== false) {
       throw new AZNewsError(
         REFUSAL_CODES.HONESTY_REFUSE,
-        `${flag} must remain false; AZNews does not claim live polling, deployed worker, spend, sovereignty, or a second door`
+        `${path}${key} must remain false; AZNews does not claim live polling, deployed worker, spend, sovereignty, infill, or a second door`
       );
     }
-  }
-  if ("infilled" in obj && obj.infilled !== false) {
-    throw new AZNewsError(
-      REFUSAL_CODES.HONESTY_REFUSE,
-      "infilled must remain false; Π-EMPTY gaps are never silently backfilled"
-    );
+    validateHonestyFlags(value, `${path}${key}.`);
   }
 }
 
