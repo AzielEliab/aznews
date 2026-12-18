@@ -1,0 +1,28 @@
+{
+  "name": "aznews",
+  "version": "0.1.0",
+  "description": "AZNews — daily and historical news aggregation temporally pinning named events, locations, and entities for 4DMap (4DM-CARD), hash-chained through the lattice.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "author": "Aziel Eliab",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AzielEliab/aznews.git"
+  },
+  "exports": {
+    ".": "./src/index.js",
+    "./worker": "./worker/src/index.js"
+  },
+  "bin": {
+    "aznews": "./src/cli.js"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.js",
+    "demo": "node src/cli.js demo",
+    "verify": "node src/cli.js verify",
+    "lamb-check": "node src/cli.js lamb-check"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
