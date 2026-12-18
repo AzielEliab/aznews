@@ -158,6 +158,12 @@ export async function build4DMCard(params) {
   if (params.h !== undefined && params.h !== null && params.h !== "" && !HASH_RE.test(String(params.h))) {
     throw new AZNewsError(REFUSAL_CODES.HASH_FAIL, "h must be a 64-character lowercase hex SHA-256 digest.");
   }
+  for (const field of ["source_hash", "content_hash"]) {
+    const v = params[field];
+    if (v !== undefined && v !== null && v !== "" && !HASH_RE.test(String(v))) {
+      throw new AZNewsError(REFUSAL_CODES.HASH_FAIL, field + " must be a 64-character lowercase hex SHA-256 digest.");
+    }
+  }
   const src = String(params.src || "aznews").trim();
   const note = String(params.note || "").trim();
 

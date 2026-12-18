@@ -26,7 +26,7 @@ import {
   VERSION,
 } from "../../src/index.js";
 
-const FORK_RE = /^[A-Za-z0-9_.-]{1,64}\/[A-Za-z0-9_.-]{1,64}$/;
+const FORK_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const BRANCH_RE = /^[A-Za-z0-9_./-]{1,80}$/;
 
 export const EVERBLOOMING_SIGIL_SVG = `<svg class="everblooming-sigil" viewBox="0 0 64 64" width="44" height="44" role="img" aria-label="Everblooming sigil" xmlns="http://www.w3.org/2000/svg">
@@ -68,7 +68,7 @@ function jsonResponse(data, status = 200, extraHeaders = {}) {
 
 function sanitizeFork(raw) {
   const value = String(raw || REPO_SLUG).trim();
-  return FORK_RE.test(value) ? value : REPO_SLUG;
+  return FORK_RE.test(value) && !value.includes("..") ? value : REPO_SLUG;
 }
 
 function sanitizeBranch(raw) {

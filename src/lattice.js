@@ -24,6 +24,8 @@ export async function computeEntryHash(entry) {
     score_is_source: entry.score_is_source,
     source_hash: entry.source_hash ?? null,
     timestamp: entry.timestamp,
+    // Full canonical digest of the stored article (event_pin only), so ANY article field mutation breaks entry_hash.
+    article_hash: entry.kind === "event_pin" ? (entry.article_hash ?? null) : null,
     // Bind top-level card metadata that the 8-field 4DM-CARD h does not cover.
     card_meta: entry.card
       ? {
@@ -66,6 +68,7 @@ export class LatticeChain {
       source_hash: article.source_hash,
       card_hash: card.h,
       article,
+      article_hash: await sha256Canonical(article),
       card,
       dissent: null,
       ...HONESTY_FLAGS,
@@ -110,6 +113,8 @@ export class LatticeChain {
 
   async appendDissent(params) {
     scanIdentity(params);
+    // Refuse caller-supplied honesty violations before anything is overwritten by HONESTY_FLAGS.
+    validateHonestyFlags(params);
     if (findCreatorExemption(params)) {
       throw new AZNewsError(
         REFUSAL_CODES.LAMB_LENS_REFUSE,
@@ -254,6 +259,12 @@ export async function verifyChain(entries) {
           push(REFUSAL_CODES.HASH_FAIL, "article source_hash does not match recomputed article source (silent rewrite)");
         }
       }
+      if (entry.article && typeof entry.article === "object") {
+        const articleHash = await sha256Canonical(entry.article);
+        if (entry.article_hash !== articleHash) {
+          push(REFUSAL_CODES.HASH_FAIL, "article_hash does not match the full canonical digest of entry.article (article field mutation)");
+        }
+      }
       if (!entry.card) push(REFUSAL_CODES.HASH_FAIL, "event_pin entry must carry its 4DM-CARD");
       if (entry.dissent) push(REFUSAL_CODES.HASH_FAIL, "unexpected dissent payload on event_pin entry");
       if (entry.article && entry.card && typeof entry.card.pi === "object" && entry.card.pi) {
@@ -266,6 +277,14 @@ export async function verifyChain(entries) {
         if (entry.card.epistemic !== entry.article.epistemic) {
           push(REFUSAL_CODES.HASH_FAIL, "card.epistemic does not match article.epistemic");
         }
+        const a = entry.article;
+        const c = entry.card;
+        const same = (x, y) => JSON.stringify(x ?? null) === JSON.stringify(y ?? null);
+        if (!same(a.entities, c.gamma?.entities)) push(REFUSAL_CODES.HASH_FAIL, "article.entities does not match card.gamma.entities");
+        if (!same(a.locations, c.gamma?.locations)) push(REFUSAL_CODES.HASH_FAIL, "article.locations does not match card.gamma.locations");
+        if (!same(a.lat, c.delta?.lat)) push(REFUSAL_CODES.HASH_FAIL, "article.lat does not match card.delta.lat");
+        if (!same(a.lon, c.delta?.lon)) push(REFUSAL_CODES.HASH_FAIL, "article.lon does not match card.delta.lon");
+        if (!same(a.epistemic_note, c.pi.epistemic_note)) push(REFUSAL_CODES.HASH_FAIL, "article.epistemic_note does not match card.pi.epistemic_note");
       }
     } else if (entry.kind === "gap_record") {
       if (entry.article !== null && entry.article !== undefined) push(REFUSAL_CODES.HASH_FAIL, "unexpected article payload on gap_record entry");
